@@ -63,11 +63,14 @@ struct VectorOfValuesHashFunction {
 	}
 };
 
-//! Compares partition values the way partitions are formed and hashed: a VARIANT as the STRUCT it is stored as.
-//! As Values they compare by meaning, where 1 and '1' are equal and "less than" is not transitive.
+//! Compares a VARIANT as it is stored, the way partitions are formed and hashed: as Values, 1 and '1' are equal
 struct PartitionValueOperations {
+	static bool ComparesAsValue(const LogicalType &type) {
+		return !type.IsNested() || !TypeVisitor::Contains(type, LogicalTypeId::VARIANT);
+	}
+
 	static bool DistinctFrom(const Value &left, const Value &right) {
-		if (!TypeVisitor::Contains(left.type(), LogicalTypeId::VARIANT)) {
+		if (ComparesAsValue(left.type())) {
 			return ValueOperations::DistinctFrom(left, right);
 		}
 		Vector left_vector(left, count_t(1));
@@ -76,7 +79,7 @@ struct PartitionValueOperations {
 	}
 
 	static bool DistinctLessThan(const Value &left, const Value &right) {
-		if (!TypeVisitor::Contains(left.type(), LogicalTypeId::VARIANT)) {
+		if (ComparesAsValue(left.type())) {
 			return ValueOperations::DistinctLessThan(left, right);
 		}
 		Vector left_vector(left, count_t(1));
@@ -4443,7 +4446,6 @@ void PartitionedCopy::EnsureFreshPartitionFileForRotation(PartitionWriteInfo &wr
 
 void PartitionedCopy::EnsureFreshPartitionFile(PartitionWriteInfo &write_info, const vector<Value> &values,
                                                FileCreationReason reason) {
-	D_ASSERT(reason == FileCreationReason::SORTED_RUN_BOUNDARY || reason == FileCreationReason::ROTATION);
 	D_ASSERT(RequiresSerializedPartitionWrites());
 
 	if (!write_info.file_state) {

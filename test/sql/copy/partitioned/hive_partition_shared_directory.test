@@ -56,7 +56,22 @@ ORDER BY id
 1	INT32
 2	VARCHAR
 
-# partitions that are flushed while the COPY still reads its input, next to a partition with a directory of its own
+# UNION members that print the same
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, union_value(a := 1)::UNION(a INTEGER, b VARCHAR)),
+        (2, union_value(b := '1')::UNION(a INTEGER, b VARCHAR))
+    ) t(id, v)
+) TO '{TEST_DIR}/shared_directory_union' (FORMAT PARQUET, PARTITION_BY (v));
+
+query II
+SELECT count(DISTINCT filename), list(id ORDER BY id)
+FROM read_parquet('{TEST_DIR}/shared_directory_union/v=1/*.parquet', hive_partitioning = false, filename = true)
+----
+2	[1, 2]
+
+# larger partitions, next to a partition with a directory of its own
 statement ok
 SET partitioned_write_flush_threshold=64;
 
@@ -98,6 +113,14 @@ GROUP BY ALL ORDER BY ALL
 ----
 INT32	30000	854985000
 INT64	30000	944985000
+
+# no file holds both
+query I
+SELECT DISTINCT count(DISTINCT variant_typeof(v))
+FROM read_parquet('{TEST_DIR}/shared_directory_equal/v=1/*.parquet', hive_partitioning = false, filename = true)
+GROUP BY filename
+----
+1
 
 # numbers and strings in one VARIANT column: every number shares its directory with a string
 statement ok
