@@ -1,0 +1,146 @@
+# name: test/sql/copy/partitioned/hive_partition_shared_directory.test
+# description: distinct partition values with the same hive name are written to one directory, each to its own file
+# group: [partitioned]
+
+require parquet
+
+# a COPY that leaves one of the partitions undrained ends at this timeout
+set query_timeout 30
+
+# 1 and '1' are distinct VARIANT values, and both are named v=1
+statement ok
+COPY (SELECT * FROM (VALUES (1, 1::VARIANT), (2, '1'::VARIANT)) t(id, v))
+TO '{TEST_DIR}/shared_directory' (FORMAT PARQUET, PARTITION_BY (v), WRITE_PARTITION_COLUMNS);
+
+query I
+SELECT parse_filename(file) FROM glob('{TEST_DIR}/shared_directory/**/*.parquet') ORDER BY ALL
+----
+data_0.parquet
+data_1.parquet
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/shared_directory/v=1/*.parquet')
+----
+2
+
+query II
+SELECT id, variant_typeof(v)
+FROM read_parquet('{TEST_DIR}/shared_directory/v=1/*.parquet', hive_partitioning = false)
+ORDER BY id
+----
+1	INT32
+2	VARCHAR
+
+# one row per file
+query I
+SELECT count(*)
+FROM read_parquet('{TEST_DIR}/shared_directory/v=1/*.parquet', hive_partitioning = false, filename = true)
+GROUP BY filename
+----
+1
+1
+
+# the same partitions, written as soon as they have a row instead of at the final drain
+statement ok
+SET partitioned_write_flush_threshold=1;
+
+statement ok
+COPY (SELECT * FROM (VALUES (1, 1::VARIANT), (2, '1'::VARIANT)) t(id, v))
+TO '{TEST_DIR}/shared_directory_immediate' (FORMAT PARQUET, PARTITION_BY (v), WRITE_PARTITION_COLUMNS);
+
+query II
+SELECT id, variant_typeof(v)
+FROM read_parquet('{TEST_DIR}/shared_directory_immediate/v=1/*.parquet', hive_partitioning = false)
+ORDER BY id
+----
+1	INT32
+2	VARCHAR
+
+# UNION members that print the same
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, union_value(a := 1)::UNION(a INTEGER, b VARCHAR)),
+        (2, union_value(b := '1')::UNION(a INTEGER, b VARCHAR))
+    ) t(id, v)
+) TO '{TEST_DIR}/shared_directory_union' (FORMAT PARQUET, PARTITION_BY (v));
+
+query II
+SELECT count(DISTINCT filename), list(id ORDER BY id)
+FROM read_parquet('{TEST_DIR}/shared_directory_union/v=1/*.parquet', hive_partitioning = false, filename = true)
+----
+2	[1, 2]
+
+# larger partitions, next to a partition with a directory of its own
+statement ok
+SET partitioned_write_flush_threshold=64;
+
+statement ok
+COPY (
+    SELECT i AS id, CASE i % 3 WHEN 0 THEN 1::VARIANT WHEN 1 THEN '1'::VARIANT ELSE 2::VARIANT END AS v
+    FROM range(30000) t(i)
+) TO '{TEST_DIR}/shared_directory_flushed' (FORMAT PARQUET, PARTITION_BY (v), WRITE_PARTITION_COLUMNS);
+
+query I
+SELECT DISTINCT parse_path(file)[-2] FROM glob('{TEST_DIR}/shared_directory_flushed/**/*.parquet') ORDER BY ALL
+----
+v=1
+v=2
+
+query IIII
+SELECT variant_typeof(v), v::VARCHAR, count(*), sum(id)
+FROM read_parquet('{TEST_DIR}/shared_directory_flushed/**/*.parquet', hive_partitioning = false)
+GROUP BY ALL ORDER BY ALL
+----
+INT32	1	10000	149985000
+INT32	2	10000	150005000
+VARCHAR	1	10000	149995000
+
+# VARIANT values that are equal but stored with different types are partitions of their own
+statement ok
+RESET partitioned_write_flush_threshold;
+
+statement ok
+COPY (
+    SELECT i AS id, CASE WHEN (i // 3000) % 2 = 0 THEN 1::INTEGER::VARIANT ELSE 1::BIGINT::VARIANT END AS v
+    FROM range(60000) t(i)
+) TO '{TEST_DIR}/shared_directory_equal' (FORMAT PARQUET, PARTITION_BY (v), WRITE_PARTITION_COLUMNS);
+
+query III
+SELECT variant_typeof(v), count(*), sum(id)
+FROM read_parquet('{TEST_DIR}/shared_directory_equal/v=1/*.parquet', hive_partitioning = false)
+GROUP BY ALL ORDER BY ALL
+----
+INT32	30000	854985000
+INT64	30000	944985000
+
+# no file holds both
+query I
+SELECT DISTINCT count(DISTINCT variant_typeof(v))
+FROM read_parquet('{TEST_DIR}/shared_directory_equal/v=1/*.parquet', hive_partitioning = false, filename = true)
+GROUP BY filename
+----
+1
+
+# numbers and strings in one VARIANT column: every number shares its directory with a string
+statement ok
+SET partitioned_write_flush_threshold=2;
+
+statement ok
+COPY (
+    SELECT i AS id, CASE WHEN i % 2 = 0 THEN (i // 2 % 700)::BIGINT::VARIANT ELSE (i // 2 % 700)::VARCHAR::VARIANT END AS v
+    FROM range(20000) t(i)
+) TO '{TEST_DIR}/shared_directory_mixed' (FORMAT PARQUET, PARTITION_BY (v), WRITE_PARTITION_COLUMNS);
+
+query I
+SELECT count(DISTINCT parse_path(file)[-2]) FROM glob('{TEST_DIR}/shared_directory_mixed/**/*.parquet')
+----
+700
+
+query IIII
+SELECT variant_typeof(v), count(DISTINCT v::VARCHAR), count(*), sum(id)
+FROM read_parquet('{TEST_DIR}/shared_directory_mixed/**/*.parquet', hive_partitioning = false)
+GROUP BY ALL ORDER BY ALL
+----
+INT64	700	10000	99990000
+VARCHAR	700	10000	100000000
