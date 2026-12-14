@@ -4,10 +4,10 @@
 #include "duckdb/execution/chunk_hasher.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/path.hpp"
+#include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/sorting/sort_strategy.hpp"
 #include "duckdb/common/types/row/integer_partitioned_tuple_data.hpp"
 #include "duckdb/common/types/row/tuple_data_iterator.hpp"
@@ -63,10 +63,19 @@ struct VectorOfValuesHashFunction {
 	}
 };
 
-//! A VARIANT is compared as it is stored, the way partitions are formed and hashed. Compared as Values, 1 and '1'
-//! are equal, and less-than is not transitive across types.
-static bool ComparesAsValue(const LogicalType &type) {
-	return !type.IsNested() || !TypeVisitor::Contains(type, LogicalTypeId::VARIANT);
+//! Compares nested values through a Vector, as Value::Hash hashes them, so the hash map and the ordered set agree on
+//! which partitions are equal. ValueOperations compares a VARIANT by meaning, where 1 and '1' are equal and less-than
+//! is not transitive across types.
+template <class OP>
+static bool ComparePartitionValues(const Value &left, const Value &right) {
+	const bool less_than = std::is_same<OP, DistinctLessThan>::value;
+	if (!left.type().IsNested()) {
+		return less_than ? ValueOperations::DistinctLessThan(left, right) : ValueOperations::DistinctFrom(left, right);
+	}
+	Vector left_vector(left, count_t(1));
+	Vector right_vector(right, count_t(1));
+	return (less_than ? VectorOperations::DistinctLessThan(left_vector, right_vector, nullptr, 1, nullptr, nullptr)
+	                  : VectorOperations::DistinctFrom(left_vector, right_vector, nullptr, 1, nullptr, nullptr)) == 1;
 }
 
 struct VectorOfValuesEquality {
@@ -75,21 +84,11 @@ struct VectorOfValuesEquality {
 			return false;
 		}
 		for (idx_t i = 0; i < a.size(); i++) {
-			if (DistinctFrom(a[i], b[i])) {
+			if (ComparePartitionValues<DistinctFrom>(a[i], b[i])) {
 				return false;
 			}
 		}
 		return true;
-	}
-
-private:
-	static bool DistinctFrom(const Value &left, const Value &right) {
-		if (ComparesAsValue(left.type())) {
-			return ValueOperations::DistinctFrom(left, right);
-		}
-		Vector left_vector(left, count_t(1));
-		Vector right_vector(right, count_t(1));
-		return VectorOperations::DistinctFrom(left_vector, right_vector, nullptr, 1, nullptr, nullptr) == 1;
 	}
 };
 
@@ -97,24 +96,14 @@ struct VectorOfValuesLess {
 	bool operator()(const vector<Value> &a, const vector<Value> &b) const {
 		const auto count = MinValue(a.size(), b.size());
 		for (idx_t i = 0; i < count; i++) {
-			if (DistinctLessThan(a[i], b[i])) {
+			if (ComparePartitionValues<DistinctLessThan>(a[i], b[i])) {
 				return true;
 			}
-			if (DistinctLessThan(b[i], a[i])) {
+			if (ComparePartitionValues<DistinctLessThan>(b[i], a[i])) {
 				return false;
 			}
 		}
 		return a.size() < b.size();
-	}
-
-private:
-	static bool DistinctLessThan(const Value &left, const Value &right) {
-		if (ComparesAsValue(left.type())) {
-			return ValueOperations::DistinctLessThan(left, right);
-		}
-		Vector left_vector(left, count_t(1));
-		Vector right_vector(right, count_t(1));
-		return VectorOperations::DistinctLessThan(left_vector, right_vector, nullptr, 1, nullptr, nullptr) == 1;
 	}
 };
 
